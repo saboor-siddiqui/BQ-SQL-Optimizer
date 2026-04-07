@@ -2,15 +2,25 @@
 stitcher.py
 -----------
 Reassembles optimized chunks from optimized_chunks/ into a single
-valid BigQuery SQL file, respecting CTE dependency order.
+valid BigQuery SQL file using CREATE TEMP TABLE statements.
+
+Output format (TEMP TABLE — NO WITH clauses):
+  CREATE TEMP TABLE <name> AS (
+    <inner SELECT body>
+  );
+  ...
+  SELECT <final columns>
+  FROM <last_temp_table>
+  ...;
 
 Handles two assembly modes:
   1. Multi-statement flat mode  — subquery_map.json exists and ALL entries are
      nesting_level=1 / parent_chunk=null.  Each optimized chunk is already a
-     complete WITH...SELECT statement; emit them semicolon-separated.
-  2. CTE assembly mode          — dependency_map.json exists (CTE-based input),
-     OR subquery_map has genuine nesting (mixed levels).  Reassemble CTEs in
-     dependency order, append main query body last.
+     complete CREATE TEMP TABLE...SELECT block; emit them concatenated with
+     blank lines between, then final SELECT.
+  2. TEMP TABLE assembly mode   — dependency_map.json exists (CTE-based input),
+     OR subquery_map has genuine nesting (mixed levels).  Reassemble TEMP TABLE
+     statements in dependency order, append main query body (plain SELECT) last.
 
 Writes: optimized_query.sql
 
@@ -22,12 +32,41 @@ import os
 import json
 import glob
 import re
+import subprocess
+import sys
 from collections import defaultdict, deque
 
 
 OPTIMIZED_DIR = "optimized_chunks"
 CHUNKS_DIR = "chunks"
 OUTPUT_FILE = "optimized_query.sql"
+
+# SQL reserved words that need backtick-quoting when used as temp table names
+_SQL_RESERVED_WORDS = frozenset({
+    "order", "group", "select", "from", "where", "join", "left", "right",
+    "inner", "outer", "on", "and", "or", "not", "in", "is", "null", "true",
+    "false", "as", "by", "having", "limit", "offset", "union", "intersect",
+    "except", "with", "create", "drop", "alter", "insert", "update", "delete",
+    "table", "temp", "temporary", "if", "exists", "case", "when", "then",
+    "else", "end", "between", "like", "over", "partition", "window",
+    "distinct", "all", "any", "some", "set", "into", "values", "default",
+    "primary", "foreign", "key", "index", "view", "function", "procedure",
+    "return", "returns", "begin", "commit", "rollback", "transaction",
+})
+
+
+# ---------------------------------------------------------------------------
+# Reserved word guard
+# ---------------------------------------------------------------------------
+
+def reserved_word_guard(name: str) -> str:
+    """
+    If `name` is a SQL reserved word (case-insensitive), wrap it in backticks
+    so it can safely be used as a TEMP TABLE name in BigQuery SQL output.
+    """
+    if name.lower() in _SQL_RESERVED_WORDS:
+        return f"`{name}`"
+    return name
 
 
 # ---------------------------------------------------------------------------
@@ -47,7 +86,7 @@ def is_flat_multi_statement(subquery_map: list) -> bool:
     """
     Return True when every entry in the map is a top-level statement
     (nesting_level == 1, parent_chunk == null).  This means each optimized
-    chunk is already a complete WITH...SELECT block — not a CTE body.
+    chunk is already a complete CREATE TEMP TABLE...SELECT block — not a CTE body.
     """
     return all(
         entry.get("nesting_level", 1) == 1 and entry.get("parent_chunk") is None
@@ -55,11 +94,22 @@ def is_flat_multi_statement(subquery_map: list) -> bool:
     )
 
 
+def is_multi_statement_nested(subquery_map: list) -> bool:
+    """
+    Return True when the subquery_map has multiple distinct statement_ids,
+    each with its own nesting hierarchy.  Each statement must be assembled
+    independently (temp tables per statement + final SELECT per statement).
+    """
+    stmt_ids = {e.get("statement_id", 1) for e in subquery_map}
+    has_nesting = any(e.get("nesting_level", 1) > 1 for e in subquery_map)
+    return len(stmt_ids) > 1 and has_nesting
+
+
 def assemble_multi_statement(subquery_map: list, chunks: dict) -> str:
     """
     Flat multi-statement mode: each chunk is a complete SQL statement.
-    Strip the chunk header comment, remove any trailing semicolon, then
-    join with ';\n\n' and append a final semicolon.
+    Strip the chunk header comment, wrap in CREATE TEMP TABLE if needed, then
+    join with '\\n\\n' separating statements.
     """
     statements = []
     for entry in subquery_map:
@@ -67,14 +117,127 @@ def assemble_multi_statement(subquery_map: list, chunks: dict) -> str:
         if chunk_id not in chunks:
             print(f"[stitcher] Warning: optimized chunk for '{chunk_id}' not found — skipping.")
             continue
-        body = strip_chunk_header(chunks[chunk_id]).strip().rstrip(";").rstrip()
+        body = strip_chunk_header(chunks[chunk_id]).strip()
         statements.append(body)
 
     if not statements:
         return "-- ERROR: No statements were assembled."
 
     print(f"[stitcher] Multi-statement mode: emitting {len(statements)} independent statement(s).")
-    return ";\n\n".join(statements) + ";"
+    return "\n\n".join(statements)
+
+
+def assemble_nested_multi_statement(subquery_map: list, chunks: dict) -> str:
+    """
+    Multi-statement nested mode: subquery_map has multiple statement_ids,
+    each containing a hierarchy of nesting_levels.
+
+    For each statement group (ordered by statement_id):
+      1. Emit CREATE TEMP TABLE <name> AS (...); for every chunk at nesting_level > 1
+         — ordered deepest first (highest nesting_level number first, so dependencies
+           are always defined before their consumers within the same statement)
+      2. Emit the outermost chunk (nesting_level == 1) as a plain SELECT ...;
+
+    Extra chunks in optimized_chunks/ that are NOT in subquery_map (created during
+    optimization) are placed automatically by scanning which subquery_map entries
+    reference them, then assigning them to the correct statement at nesting_level + 1.
+
+    Statement groups are separated by two blank lines.
+    """
+    from collections import defaultdict as _dd
+
+    # Group entries by statement_id, preserving insertion order
+    by_stmt: dict = _dd(list)
+    all_map_chunk_ids = {e["chunk_id"] for e in subquery_map}
+    for entry in subquery_map:
+        by_stmt[entry.get("statement_id", 1)].append(entry)
+
+    # Find extra chunks not in subquery_map (created during optimization)
+    extra_chunks = sorted(name for name in chunks if name not in all_map_chunk_ids)
+    if extra_chunks:
+        print(f"\n[stitcher] Found {len(extra_chunks)} optimization-created chunk(s) "
+              f"not in subquery_map: {extra_chunks}")
+
+        # For each extra chunk, find which statement to place it in by scanning
+        # which subquery_map entries reference it, then assign at level + 1.
+        for extra_name in extra_chunks:
+            best_stmt = None
+            best_level = 0
+
+            for stmt_id, entries in by_stmt.items():
+                for entry in entries:
+                    cid = entry["chunk_id"]
+                    if cid not in chunks:
+                        continue
+                    body = strip_chunk_header(chunks[cid])
+                    if re.search(rf'\b{re.escape(extra_name)}\b', body):
+                        candidate_level = entry.get("nesting_level", 1) + 1
+                        if candidate_level > best_level:
+                            best_level = candidate_level
+                            best_stmt = stmt_id
+
+            if best_stmt is None:
+                best_stmt = 1
+                best_level = 2
+                print(f"[stitcher] Warning: no referencing chunk found for '{extra_name}' "
+                      f"— placing in statement 1 at level 2")
+
+            print(f"[stitcher] Placing '{extra_name}' → statement {best_stmt}, level {best_level}")
+            by_stmt[best_stmt].append({
+                "chunk_id": extra_name,
+                "nesting_level": best_level,
+                "statement_id": best_stmt,
+                "parent_chunk": None,
+                "join_type": None,
+            })
+
+    all_stmt_blocks = []
+
+    for stmt_id in sorted(by_stmt.keys()):
+        entries = by_stmt[stmt_id]
+
+        # Sort: deepest (highest nesting_level) first so each TEMP TABLE is defined
+        # before anything that references it within the same statement
+        sorted_entries = sorted(entries, key=lambda e: -e.get("nesting_level", 1))
+
+        stmt_parts = []
+        final_select = None
+
+        for entry in sorted_entries:
+            chunk_id = entry["chunk_id"]
+            level = entry.get("nesting_level", 1)
+
+            if chunk_id not in chunks:
+                print(f"[stitcher] Warning: chunk '{chunk_id}' not found — skipping.")
+                continue
+
+            raw_sql = chunks[chunk_id]
+            body = strip_chunk_header(raw_sql)
+
+            if level == 1:
+                # Outermost chunk = final plain SELECT for this statement
+                final_select = strip_temp_table_wrapper(body, chunk_id)
+                final_select = final_select.rstrip(";").rstrip() + ";"
+            else:
+                safe_name = reserved_word_guard(chunk_id)
+                inner = strip_temp_table_wrapper(body, chunk_id)
+                indented_inner = indent(inner, 2)
+                stmt_parts.append(
+                    f"CREATE TEMP TABLE {safe_name} AS (\n{indented_inner}\n);"
+                )
+
+        if final_select:
+            stmt_parts.append(final_select)
+        else:
+            print(f"[stitcher] Warning: statement {stmt_id} has no outermost SELECT (level=1).")
+
+        if stmt_parts:
+            all_stmt_blocks.append("\n\n".join(stmt_parts))
+
+        print(f"[stitcher] Statement {stmt_id}: assembled {len(stmt_parts)} part(s).")
+
+    print(f"[stitcher] Nested multi-statement: {len(all_stmt_blocks)} statement block(s).")
+    return "\n\n\n".join(all_stmt_blocks)
 
 
 def load_dependency_map() -> dict:
@@ -91,7 +254,7 @@ def load_optimized_chunks() -> dict:
     Returns dict: { chunk_name -> sql_content }
 
     Scans both the canonical chunk_*.sql pattern AND any extra *.sql files
-    written by the agent (e.g. order_aggregates.sql for a newly extracted CTE).
+    written by the agent (e.g. order_aggregates.sql for a newly extracted temp table).
     """
     # Collect all .sql files in the optimized dir
     all_files = sorted(glob.glob(os.path.join(OPTIMIZED_DIR, "*.sql")))
@@ -103,6 +266,9 @@ def load_optimized_chunks() -> dict:
 
     chunks = {}
     for f in all_files:
+        # Skip .gitkeep or empty sentinel files
+        if os.path.basename(f).startswith("."):
+            continue
         with open(f) as fh:
             content = fh.read()
         name = extract_chunk_name(content, f)
@@ -128,11 +294,11 @@ def extract_chunk_name(content: str, filepath: str) -> str:
 def infer_dependencies_from_sql(chunks: dict) -> dict:
     """
     Build a dependency map by scanning each chunk's SQL for references
-    to other chunk names.  This picks up agent-created CTEs (e.g.
+    to other chunk names.  This picks up agent-created temp tables (e.g.
     order_aggregates) that were never in the original dependency_map.json.
 
     Returns a dep-map dict with the same structure as dependency_map.json:
-        { chunk_name: { "type": "cte", "depends_on": [...] } }
+        { chunk_name: { "type": "temp_table", "depends_on": [...] } }
     """
     chunk_names = set(chunks.keys()) - {"__MAIN_QUERY__"}
     inferred: dict = {}
@@ -143,11 +309,11 @@ def infer_dependencies_from_sql(chunks: dict) -> dict:
         for other in chunk_names:
             if other == name:
                 continue
-            # Look for the other CTE name as a standalone word (FROM x / JOIN x / CTE ref)
+            # Look for the other temp table name as a standalone word
             if re.search(rf'\b{re.escape(other)}\b', body):
                 deps.append(other)
 
-        ctype = "body" if name == "__MAIN_QUERY__" else "cte"
+        ctype = "body" if name == "__MAIN_QUERY__" else "temp_table"
         inferred[name] = {"type": ctype, "depends_on": sorted(deps)}
 
     return inferred
@@ -155,14 +321,12 @@ def infer_dependencies_from_sql(chunks: dict) -> dict:
 
 def merge_dep_maps(original: dict, inferred: dict) -> dict:
     """
-    Merge the original dependency_map.json (authoritative for known CTEs)
-    with the inferred map (fills in agent-created CTEs that are missing).
+    Merge the original dependency_map.json (authoritative for known entries)
+    with the inferred map (fills in agent-created temp tables that are missing).
 
     Strategy:
-    - For keys present in original → keep original entry (it was hand-crafted
-      or written by the chunker and is more reliable).
-    - For keys in inferred but NOT in original → add them (these are new CTEs
-      the agent promoted, e.g. order_aggregates extracted from a subquery).
+    - For keys present in original → keep original entry.
+    - For keys in inferred but NOT in original → add them (new temp tables).
 
     Logs clearly so the operator can see what was auto-detected.
     """
@@ -170,23 +334,21 @@ def merge_dep_maps(original: dict, inferred: dict) -> dict:
 
     new_keys = set(inferred.keys()) - set(original.keys())
     if new_keys:
-        print(f"\n[stitcher] Auto-detected {len(new_keys)} agent-created CTE(s) "
+        print(f"\n[stitcher] Auto-detected {len(new_keys)} agent-created TEMP TABLE(s) "
               f"not in dependency_map.json:")
         for k in sorted(new_keys):
             merged[k] = inferred[k]
             print(f"  + {k}  depends_on={inferred[k]['depends_on']}")
     else:
-        print("[stitcher] No new CTEs detected beyond dependency_map.json.")
+        print("[stitcher] No new TEMP TABLEs detected beyond dependency_map.json.")
 
-    # Also patch depends_on for known nodes that now reference a new CTE
-    # (the original map may list a dependency that didn't exist before)
+    # Also patch depends_on for known nodes that now reference a new temp table
     for k in original:
         for dep in original[k].get("depends_on", []):
             if dep not in merged:
-                # dep was referenced but never had an entry — add a stub
                 print(f"[stitcher] Warning: '{k}' depends on '{dep}' "
                       f"which has no entry — adding stub.")
-                merged[dep] = {"type": "cte", "depends_on": []}
+                merged[dep] = {"type": "temp_table", "depends_on": []}
 
     return merged
 
@@ -217,7 +379,6 @@ def detect_cycles(dep_map: dict) -> list:
                 if child not in dep_map:
                     continue
                 if color[child] == GRAY:
-                    # Cycle detected — extract the cycle from path
                     try:
                         idx = path.index(child)
                         cycles.append(path[idx:] + [child])
@@ -241,38 +402,30 @@ def detect_cycles(dep_map: dict) -> list:
 def topological_sort(dep_map: dict) -> list:
     """
     Kahn's algorithm — returns chunk names in dependency order.
-    CTEs that nothing depends on go last among CTEs; __MAIN_QUERY__ always last.
-
-    If cycles are detected, they are broken alphabetically (safe fallback —
-    BigQuery will catch genuine SQL cycles at parse time).  A WARNING comment
-    is printed so the operator knows which CTEs were affected.
+    Temp tables that nothing depends on go last among temp tables; __MAIN_QUERY__ always last.
     """
     if not dep_map:
         return []
 
-    # ── Cycle detection ───────────────────────────────────────────────────────
+    # Cycle detection
     cycles = detect_cycles(dep_map)
     if cycles:
         print("\n[stitcher] WARNING: Dependency cycles detected!")
         for cycle in cycles:
             print(f"  Cycle: {' → '.join(cycle)}")
         print("[stitcher] Breaking cycles alphabetically. Verify SQL is semantically correct.")
-        # Remove cycle-causing edges (keep the node, drop the back-edge)
         dep_map = dict(dep_map)  # shallow copy
-        cycle_nodes: set = set()
         for cycle in cycles:
-            cycle_nodes.update(cycle)
+            cycle_set = set(cycle)
             for node in cycle:
                 if node in dep_map:
-                    # Remove dependencies that point to earlier nodes in the cycle
-                    cycle_set = set(cycle)
                     safe_deps = [
                         d for d in dep_map[node].get("depends_on", [])
                         if d not in cycle_set or d == dep_map[node].get("depends_on", [None])[0]
                     ]
                     dep_map[node] = dict(dep_map[node], depends_on=safe_deps)
 
-    # ── Kahn's algorithm ──────────────────────────────────────────────────────
+    # Kahn's algorithm
     in_degree = defaultdict(int)
     graph = defaultdict(list)
     all_nodes = set(dep_map.keys())
@@ -299,7 +452,7 @@ def topological_sort(dep_map: dict) -> list:
             if in_degree[neighbor] == 0 and neighbor != "__MAIN_QUERY__":
                 queue.append(neighbor)
 
-    # Safety net: any node not reached (residual from broken cycles) appended alphabetically
+    # Safety net: any node not reached appended alphabetically
     visited = set(result)
     for node in sorted(all_nodes):
         if node not in visited and node != "__MAIN_QUERY__":
@@ -328,20 +481,31 @@ def strip_chunk_header(sql: str) -> str:
     return "\n".join(clean).strip()
 
 
-def strip_cte_wrapper(sql: str, cte_name: str) -> str:
+def strip_temp_table_wrapper(sql: str, table_name: str) -> str:
     """
-    If the optimized chunk was written as a full SELECT statement,
-    extract just the inner body for use inside the WITH block.
-    The agent may have written: SELECT ... or WITH ... AS (SELECT ...)
-    We want just the SELECT body to place inside: cte_name AS (...)
-    """
-    sql = sql.strip()
+    Strip any existing CREATE TEMP TABLE wrapper from an optimized chunk file
+    so the inner SELECT body can be re-wrapped cleanly.
 
-    # If it starts with SELECT, it's already the body
-    if re.match(r'^\s*SELECT', sql, re.IGNORECASE):
+    Handles these cases:
+      1. Already a plain SELECT body → return as-is
+      2. CREATE TEMP TABLE <name> AS ( ... ); → extract inner body
+      3. WITH <name> AS ( ... ) legacy format → extract inner body
+    """
+    sql = sql.strip().rstrip(";").strip()
+
+    # Case 1: already a plain SELECT
+    if re.match(r'^\s*SELECT\b', sql, re.IGNORECASE):
         return sql
 
-    # If it wraps itself in WITH name AS (...), extract the inner body
+    # Case 2: CREATE TEMP TABLE <name> AS ( ... )
+    m = re.match(
+        r'^\s*CREATE\s+TEMP(?:ORARY)?\s+TABLE\s+\S+\s+AS\s*\((.*)\)\s*$',
+        sql, re.IGNORECASE | re.DOTALL
+    )
+    if m:
+        return m.group(1).strip()
+
+    # Case 3: WITH <name> AS ( ... ) legacy format
     m = re.match(
         r'^\s*WITH\s+\w+\s+AS\s*\((.*)\)\s*$',
         sql, re.IGNORECASE | re.DOTALL
@@ -354,9 +518,10 @@ def strip_cte_wrapper(sql: str, cte_name: str) -> str:
 
 def assemble(sorted_names: list, chunks: dict) -> str:
     """
-    Assembles the final SQL with proper WITH ... AS (...) structure.
+    Assembles the final SQL using CREATE TEMP TABLE ... AS (...); structure.
+    The final __MAIN_QUERY__ (or outer_select) is emitted as a plain SELECT.
     """
-    cte_parts = []
+    parts = []
     main_body = None
 
     for name in sorted_names:
@@ -370,24 +535,21 @@ def assemble(sorted_names: list, chunks: dict) -> str:
         if name == "__MAIN_QUERY__":
             main_body = body
         else:
-            inner = strip_cte_wrapper(body, name)
-            cte_parts.append(f"{name} AS (\n  {indent(inner, 2)}\n)")
-
-    lines = []
-
-    if cte_parts:
-        lines.append("WITH")
-        for i, part in enumerate(cte_parts):
-            comma = "," if i < len(cte_parts) - 1 else ""
-            lines.append(part + comma)
-        lines.append("")
+            safe_name = reserved_word_guard(name)
+            inner = strip_temp_table_wrapper(body, name)
+            indented = indent(inner, 2)
+            parts.append(f"CREATE TEMP TABLE {safe_name} AS (\n{indented}\n);")
 
     if main_body:
-        lines.append(main_body)
+        # The main body should be a plain SELECT; strip any CREATE TEMP TABLE wrapper
+        main_body_clean = strip_temp_table_wrapper(main_body, "__MAIN_QUERY__")
+        # Ensure it ends with a semicolon
+        main_body_clean = main_body_clean.rstrip(";").rstrip() + ";"
+        parts.append(main_body_clean)
     else:
-        lines.append("-- WARNING: Main query body was not found in optimized chunks.")
+        parts.append("-- WARNING: Main query body was not found in optimized chunks.")
 
-    return "\n".join(lines)
+    return "\n\n".join(parts)
 
 
 def indent(text: str, spaces: int) -> str:
@@ -428,60 +590,170 @@ def _split_stmts_for_validation(sql: str) -> list:
 
 def validate_bq_syntax(sql: str) -> list:
     """
-    Validate the assembled SQL against BigQuery-specific rules.
+    Validate the assembled SQL against BigQuery-specific TEMP TABLE rules.
     Returns a list of (check_name, passed: bool, detail: str) tuples.
-    Prints a PASS/FAIL checklist.
+    Scans line-by-line and reports exact line numbers for all violations.
 
     Checks:
-      1. No nested WITH clause inside a CTE definition
+      1. No WITH keyword in output (must use CREATE TEMP TABLE instead)
       2. No quoted INTERVAL syntax  (INTERVAL '90' DAY — invalid in BQ standard SQL)
-      3. No SELECT * in any CTE or final SELECT
-      4. No duplicate CTE names within the same statement
+      3. No SELECT * in any statement
+      4. No duplicate TEMP TABLE names within the output file
+      5. No inline FROM (...) or JOIN (...) subqueries
+      6. No forward references (temp table used before it is defined)
     """
     results = []
+    lines = sql.splitlines()
 
-    # Check 1: No nested WITH (WITH inside a CTE body)
-    # Pattern: AS ( ... WITH  — simplified; catches the most common case
-    nested = re.search(r'\bAS\s*\(\s*(?:--[^\n]*)?\s*WITH\b', sql, re.IGNORECASE | re.DOTALL)
+    # ── Build block-comment-aware code_lines (skips -- and /* */ lines) ───────
+    block_comment_lines: set = set()
+    in_block = False
+    for i, line in enumerate(lines, 1):
+        if in_block:
+            block_comment_lines.add(i)
+            if '*/' in line:
+                in_block = False
+                rest = line[line.index('*/') + 2:].strip()
+                if rest:
+                    block_comment_lines.discard(i)
+        else:
+            if '/*' in line:
+                before = line[:line.index('/*')].strip()
+                after_open = line[line.index('/*') + 2:]
+                if '*/' not in after_open:
+                    in_block = True
+                    if not before:
+                        block_comment_lines.add(i)
+
+    code_lines = [
+        (i + 1, line)
+        for i, line in enumerate(lines)
+        if not line.strip().startswith("--")
+        and (i + 1) not in block_comment_lines
+    ]
+
+    # ── Check 1: No WITH keyword ──────────────────────────────────────────────
+    with_violations = []
+    for lineno, line in code_lines:
+        clean_line = re.sub(r'/\*.*?\*/', '', line)  # strip inline block comments
+        if re.search(r'\bWITH\b', clean_line, re.IGNORECASE):
+            with_violations.append(f"Line {lineno}: {line.strip()[:80]}")
     results.append((
-        "No nested WITH clauses",
-        not bool(nested),
-        f"Found at: {nested.group(0)[:40]!r}" if nested else ""
+        "No WITH keyword (must use CREATE TEMP TABLE)",
+        len(with_violations) == 0,
+        "; ".join(with_violations) if with_violations else ""
     ))
 
-    # Check 2: No quoted INTERVAL (INTERVAL '90' DAY)
-    q_interval = re.search(r"\bINTERVAL\s+'[^']+'\s+\w+", sql, re.IGNORECASE)
+    # ── Check 2: No quoted INTERVAL ───────────────────────────────────────────
+    q_interval_violations = []
+    for lineno, line in code_lines:
+        if re.search(r"\bINTERVAL\s+'[^']+'\s+\w+", line, re.IGNORECASE):
+            q_interval_violations.append(f"Line {lineno}: {line.strip()[:80]}")
     results.append((
         "No quoted INTERVAL syntax",
-        not bool(q_interval),
-        f"Found: {q_interval.group(0)!r}" if q_interval else ""
+        len(q_interval_violations) == 0,
+        "; ".join(q_interval_violations) if q_interval_violations else ""
     ))
 
-    # Check 3: No SELECT *
-    select_star = re.search(r'\bSELECT\s+\*', sql, re.IGNORECASE)
+    # ── Check 3: No SELECT * ─────────────────────────────────────────────────
+    select_star_violations = []
+    for lineno, line in code_lines:
+        if re.search(r'\bSELECT\s+\*', line, re.IGNORECASE):
+            select_star_violations.append(f"Line {lineno}: {line.strip()[:80]}")
     results.append((
         "No SELECT *",
-        not bool(select_star),
-        "SELECT * present — enumerate columns explicitly" if select_star else ""
+        len(select_star_violations) == 0,
+        "; ".join(select_star_violations) if select_star_violations else ""
     ))
 
-    # Check 4: No duplicate CTE names within same statement
-    statements = _split_stmts_for_validation(sql)
-    dup_detail = []
-    for i, stmt in enumerate(statements, 1):
-        names = re.findall(r'\b(\w+)\s+AS\s*\(', stmt, re.IGNORECASE)
-        seen: set = set()
-        for name in names:
-            if name.upper() in seen:
-                dup_detail.append(f"Stmt {i}: '{name}'")
-            seen.add(name.upper())
+    # ── Check 4: No duplicate TEMP TABLE names ────────────────────────────────
+    temp_table_names = []
+    for lineno, line in code_lines:
+        m = re.match(r'\s*CREATE\s+TEMP(?:ORARY)?\s+TABLE\s+(`?\w+`?)', line, re.IGNORECASE)
+        if m:
+            temp_table_names.append((m.group(1).strip('`').upper(), lineno))
+    seen_names: dict = {}
+    dup_violations = []
+    for name, lineno in temp_table_names:
+        if name in seen_names:
+            dup_violations.append(
+                f"Line {lineno}: duplicate TEMP TABLE name '{name}' "
+                f"(first defined at line {seen_names[name]})"
+            )
+        else:
+            seen_names[name] = lineno
     results.append((
-        "No duplicate CTE names",
-        len(dup_detail) == 0,
-        "; ".join(dup_detail) if dup_detail else ""
+        "No duplicate TEMP TABLE names",
+        len(dup_violations) == 0,
+        "; ".join(dup_violations) if dup_violations else ""
     ))
 
-    # Print checklist
+    # ── Check 5: No inline FROM/JOIN subqueries ───────────────────────────────
+    inline_violations = []
+    for lineno, line in code_lines:
+        clean_line = re.sub(r'/\*.*?\*/', '', line)  # strip inline block comments
+        if re.search(r'\b(?:FROM|JOIN)\s*\(', clean_line, re.IGNORECASE):
+            inline_violations.append(f"Line {lineno}: {line.strip()[:80]}")
+    results.append((
+        "No inline FROM/JOIN subqueries",
+        len(inline_violations) == 0,
+        "; ".join(inline_violations[:3]) if inline_violations else ""
+    ))
+
+    # ── Check 6: No forward references ───────────────────────────────────────
+    # Build ordered list of defined temp table names and where they're defined
+    defined_order = []  # [(name, lineno)]
+    for lineno, line in code_lines:
+        m = re.match(r'\s*CREATE\s+TEMP(?:ORARY)?\s+TABLE\s+(`?\w+`?)', line, re.IGNORECASE)
+        if m:
+            defined_order.append((m.group(1).strip('`').upper(), lineno))
+
+    forward_violations = []
+    all_defined_names = {n for n, _ in defined_order}
+    defined_so_far: set = set()
+    # Track which lines are inside a CREATE TEMP TABLE body
+    current_table_start_line = None
+    brace_depth = 0
+    in_create_body = False
+    body_lines_by_table: dict = defaultdict(list)
+    current_table_name_tracking = None
+
+    # Simple pass: for each CREATE TEMP TABLE block, check if its body
+    # references any temp table not yet defined above it
+    create_definition_lines = {lineno: name.strip('`').upper()
+                                for name, lineno in defined_order}
+
+    stmt_texts = _split_stmts_for_validation(sql)
+    stmt_defined_before = set()
+    for stmt in stmt_texts:
+        stmt_upper = stmt.upper().strip()
+        m = re.match(r'CREATE\s+TEMP(?:ORARY)?\s+TABLE\s+(`?\w+`?)', stmt_upper)
+        if m:
+            this_name = m.group(1).strip('`')
+            # Check if this table's body references any table not yet defined
+            for other_name in all_defined_names:
+                if other_name == this_name:
+                    continue
+                if other_name not in stmt_defined_before:
+                    # Check if this name is actually referenced in the body
+                    body_match = re.search(
+                        rf'\b{re.escape(other_name)}\b',
+                        stmt_upper
+                    )
+                    if body_match:
+                        forward_violations.append(
+                            f"TEMP TABLE '{this_name}' references '{other_name}' "
+                            f"which is defined later (forward reference)"
+                        )
+            stmt_defined_before.add(this_name)
+
+    results.append((
+        "No forward references between TEMP TABLEs",
+        len(forward_violations) == 0,
+        "; ".join(forward_violations[:3]) if forward_violations else ""
+    ))
+
+    # Print checklist with line numbers
     print("\n[stitcher] BQ syntax validation:")
     for check_name, passed, detail in results:
         status = "  PASS" if passed else "  FAIL"
@@ -499,19 +771,23 @@ def validate_basic(sql: str) -> list:
     warnings = []
     upper = sql.upper()
 
+    if "WITH" in upper and not re.search(r'--.*WITH', upper):
+        warnings.append("WITH keyword detected — output must use CREATE TEMP TABLE instead.")
+
     if "SELECT *" in upper:
         warnings.append("SELECT * still present — consider specifying columns explicitly.")
 
     if not re.search(r'_PARTITIONDATE|_PARTITIONTIME|DATE\(|TIMESTAMP_TRUNC', upper):
         warnings.append("No obvious partition filter detected. Verify partition pruning is in place.")
 
-    # Check for duplicate CTE names
-    cte_names = re.findall(r'\b(\w+)\s+AS\s*\(', sql, re.IGNORECASE)
+    # Check for duplicate TEMP TABLE names
+    temp_names = re.findall(r'CREATE\s+TEMP(?:ORARY)?\s+TABLE\s+(`?\w+`?)', sql, re.IGNORECASE)
     seen = set()
-    for name in cte_names:
-        if name.upper() in seen:
-            warnings.append(f"Duplicate CTE name detected: '{name}'")
-        seen.add(name.upper())
+    for name in temp_names:
+        clean = name.strip('`').upper()
+        if clean in seen:
+            warnings.append(f"Duplicate TEMP TABLE name detected: '{name}'")
+        seen.add(clean)
 
     return warnings
 
@@ -532,9 +808,15 @@ def main():
         print("\n[stitcher] Detected flat subquery_map — using multi-statement assembly.")
         final_sql = assemble_multi_statement(subquery_map, chunks)
 
+    elif subquery_map is not None and is_multi_statement_nested(subquery_map):
+        # ── PATH A2: multi-statement each with nested subqueries ─────────────
+        print("\n[stitcher] Detected multi-statement nested subquery_map — "
+              "using statement-aware TEMP TABLE assembly.")
+        final_sql = assemble_nested_multi_statement(subquery_map, chunks)
+
     else:
-        # ── PATH B: CTE assembly (dependency_map or nested subquery_map) ──────
-        print("\n[stitcher] Using CTE dependency assembly.")
+        # ── PATH B: TEMP TABLE assembly (dependency_map or nested subquery_map) ─
+        print("\n[stitcher] Using TEMP TABLE dependency assembly.")
 
         original_dep_map = load_dependency_map()
 
@@ -577,15 +859,37 @@ def main():
     print(f"\n[stitcher] Written: {OUTPUT_FILE} ({len(final_sql.splitlines())} lines)")
 
     # ── 8. Basic validate ─────────────────────────────────────────────────────
-    warnings = validate_basic(final_sql)
-    if warnings:
+    basic_warnings = validate_basic(final_sql)
+    if basic_warnings:
         print("\n[stitcher] Additional validation warnings:")
-        for w in warnings:
+        for w in basic_warnings:
             print(f"  ⚠  {w}")
     else:
         print("[stitcher] Validation: no additional issues found.")
 
-    print("\n[stitcher] Done. Run: python tools/verify_output.py")
+    # ── 9. Auto-run verify_output.py ─────────────────────────────────────────
+    print("\n[stitcher] Running verify_output.py...")
+    verify_script = os.path.join("tools", "verify_output.py")
+    if os.path.exists(verify_script):
+        try:
+            result = subprocess.run(
+                [sys.executable, verify_script, OUTPUT_FILE],
+                capture_output=True,
+                text=True
+            )
+            print(result.stdout)
+            if result.stderr:
+                print(result.stderr)
+            if result.returncode != 0:
+                print("[stitcher] WARNING: verify_output.py found issues — review before use")
+            else:
+                print("[stitcher] verify_output.py: all checks passed.")
+        except Exception as e:
+            print(f"[stitcher] Could not run verify_output.py: {e}")
+    else:
+        print(f"[stitcher] verify_output.py not found at {verify_script} — skipping.")
+
+    print("\n[stitcher] Done.")
 
 
 if __name__ == "__main__":
