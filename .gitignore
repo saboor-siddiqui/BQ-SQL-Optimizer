@@ -12,9 +12,13 @@ dist/
 build/
 
 # Pipeline artifacts (generated at runtime — not committed)
-chunks/
-annotations/
-optimized_chunks/
+# .gitkeep files are tracked to preserve empty dirs; everything else is ignored
+chunks/*
+!chunks/.gitkeep
+annotations/*
+!annotations/.gitkeep
+optimized_chunks/*
+!optimized_chunks/.gitkeep
 cross_chunk_report.json
 optimized_query.sql
 optimized_query_v2.sql
