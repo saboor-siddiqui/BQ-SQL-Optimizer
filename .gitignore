@@ -1,0 +1,20 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+
+# Pipeline artifacts (generated at runtime — not committed)
+chunks/
+annotations/
+optimized_chunks/
+cross_chunk_report.json
+optimized_query.sql
+optimized_query_v2.sql
