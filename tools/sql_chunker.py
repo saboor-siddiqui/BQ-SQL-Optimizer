@@ -28,6 +28,7 @@ import sys
 import os
 import re
 import json
+import time
 
 try:
     import sqlglot
@@ -51,12 +52,17 @@ def ensure_dirs():
 # SQL structure detection
 # ---------------------------------------------------------------------------
 
-def detect_sql_structure(sql: str) -> str:
+def detect_sql_structure(sql: str, pre_parsed_tree=None) -> str:
     """
     Classify the SQL structure:
       'cte'     — starts with WITH clause, no inline FROM/JOIN subqueries in CTE bodies
       'non_cte' — no WITH clause
       'mixed'   — has WITH clause AND inline subqueries within at least one CTE body
+
+    Parameters:
+      sql            — raw SQL string
+      pre_parsed_tree — (optional) pre-parsed sqlglot AST to avoid double parsing.
+                        If provided and SQL starts with WITH, uses this tree directly.
 
     This drives the branching in extract_ctes_and_body().
     """
@@ -66,8 +72,11 @@ def detect_sql_structure(sql: str) -> str:
 
     # Has WITH — inspect CTE bodies for inline subqueries via AST
     try:
-        tree = sqlglot.parse_one(stripped, dialect="bigquery",
-                                 error_level=sqlglot.ErrorLevel.WARN)
+        if pre_parsed_tree is not None:
+            tree = pre_parsed_tree
+        else:
+            tree = sqlglot.parse_one(stripped, dialect="bigquery",
+                                     error_level=sqlglot.ErrorLevel.WARN)
         with_clause = tree.find(exp.With)
         if with_clause:
             for cte in with_clause.expressions:
@@ -83,7 +92,7 @@ def detect_sql_structure(sql: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Statement splitter (respects comments, quoted strings, dollar-quotes)
+# Statement splitter — index-tracking approach (O(n), no char-by-char append)
 # ---------------------------------------------------------------------------
 
 def split_statements(sql: str) -> list:
@@ -95,27 +104,27 @@ def split_statements(sql: str) -> list:
       - dollar-quoted strings ($$ ... $$ or $tag$ ... $tag$)  [edge case 5]
       - quoted strings (' ... ' / " ... " / ` ... `)
     The last statement is kept even if it has no trailing semicolon [edge case 4].
+
+    Performance: uses start/end index tracking and string slicing instead of
+    character-by-character list accumulation.  This is O(n) rather than O(n²)
+    for large SQL files.
     """
     statements = []
-    current: list = []
-    i = 0
     n = len(sql)
+    i = 0
+    stmt_start = 0  # start of the current statement in sql
 
     while i < n:
         # ── line comment ─────────────────────────────────────────────────────
         if sql[i:i+2] == '--':
             end = sql.find('\n', i)
-            end = n if end == -1 else end + 1
-            current.append(sql[i:end])
-            i = end
+            i = n if end == -1 else end + 1
             continue
 
         # ── block comment ────────────────────────────────────────────────────
         if sql[i:i+2] == '/*':
             end = sql.find('*/', i + 2)
-            end = n if end == -1 else end + 2
-            current.append(sql[i:end])
-            i = end
+            i = n if end == -1 else end + 2
             continue
 
         # ── dollar-quoted string: $$...$$ or $tag$...$tag$ ───────────────────
@@ -124,9 +133,7 @@ def split_statements(sql: str) -> list:
             if m:
                 tag = m.group(0)          # e.g. '$$' or '$my_tag$'
                 end = sql.find(tag, i + len(tag))
-                end = n if end == -1 else end + len(tag)
-                current.append(sql[i:end])
-                i = end
+                i = n if end == -1 else end + len(tag)
                 continue
 
         # ── quoted string / backtick identifier ─────────────────────────────
@@ -141,24 +148,22 @@ def split_statements(sql: str) -> list:
                     j += 1
                     break
                 j += 1
-            current.append(sql[i:j])
             i = j
             continue
 
         # ── statement terminator ─────────────────────────────────────────────
         if sql[i] == ';':
-            stmt = ''.join(current).strip()
+            stmt = sql[stmt_start:i].strip()
             if stmt:
                 statements.append(stmt)
-            current = []
             i += 1
+            stmt_start = i
             continue
 
-        current.append(sql[i])
         i += 1
 
     # Final statement — may have no trailing semicolon (edge case 4)
-    remaining = ''.join(current).strip()
+    remaining = sql[stmt_start:].strip()
     if remaining:
         statements.append(remaining)
 
@@ -169,20 +174,30 @@ def split_statements(sql: str) -> list:
 # Pure subquery map builder — no file I/O, used by tests and chunk_non_cte_subqueries
 # ---------------------------------------------------------------------------
 
-def build_subquery_map_from_sql(sql: str) -> list:
+def build_subquery_map_from_sql(sql: str):
     """
     Build the subquery_map list from raw SQL without writing any files.
     Used by run_self_tests() for consistency checks, and by chunk_non_cte_subqueries().
 
-    Returns a list of dicts with keys:
-        chunk_id, nesting_level, parent_chunk, join_type, statement_id
+    Returns:
+        (subquery_map, warnings)  where:
+          subquery_map — list of dicts with keys:
+              chunk_id, nesting_level, parent_chunk, join_type, statement_id
+          warnings     — list of warning strings for malformed/skipped statements
     """
     subquery_map = []
+    warnings = []
     statements = split_statements(sql)
     non_empty = [s for s in statements if s.strip()]
 
     for stmt_idx, stmt in enumerate(non_empty):
-        extracted = extract_subqueries_from_statement(stmt, stmt_idx)
+        try:
+            extracted = extract_subqueries_from_statement(stmt, stmt_idx)
+        except Exception as e:
+            warnings.append(
+                f"Statement {stmt_idx + 1}: extraction failed — {e!r}. Skipped."
+            )
+            continue
         for c in extracted:
             subquery_map.append({
                 "chunk_id":      c["chunk_id"],
@@ -192,7 +207,7 @@ def build_subquery_map_from_sql(sql: str) -> list:
                 "statement_id":  c.get("statement_id", stmt_idx + 1),
             })
 
-    return subquery_map
+    return subquery_map, warnings
 
 
 # ---------------------------------------------------------------------------
@@ -266,14 +281,12 @@ def _extract_mixed_chunks(sql: str):
             cte_body_sql = cte.this.sql(dialect="bigquery", pretty=True)
 
             # Extract inline subqueries within this CTE body
-            # stmt_idx=cte_idx keeps statement_ids distinct per CTE
             sub_extracted = extract_subqueries_from_statement(
                 cte_body_sql, stmt_idx=0, outer_name=cte_name
             )
 
             for sc in sub_extracted:
                 if sc["chunk_id"] == cte_name:
-                    # This is the CTE body itself
                     chunks.append({
                         "name": cte_name,
                         "sql": f"-- CTE: {cte_name}\n{cte_body_sql}",
@@ -324,6 +337,7 @@ def chunk_non_cte_subqueries(sql: str):
     """
     chunks = []
     all_chunk_infos = []
+    all_warnings = []
 
     statements = split_statements(sql)
     non_empty = [s for s in statements if s.strip()]
@@ -354,6 +368,11 @@ def chunk_non_cte_subqueries(sql: str):
     with open(map_path, "w") as f:
         json.dump(subquery_map, f, indent=2)
     print(f"[chunker] Subquery map: {map_path}")
+
+    if all_warnings:
+        print("\n[chunker] Warnings from subquery extraction:")
+        for w in all_warnings:
+            print(f"  ⚠  {w}")
 
     return chunks
 
@@ -438,13 +457,9 @@ def extract_subqueries_from_statement(stmt: str, stmt_idx: int,
         if not isinstance(node, exp.Expression):
             return
 
-        # Track subquery already handled via handle_subquery — skip it in generic
-        # traversal below so we never visit the same subquery body twice (which
-        # would create duplicate entries with wrong nesting levels / parents).
         already_handled = None
 
-        # FROM clause subquery — edge cases 6/7/8 do NOT reach here since their
-        # parens are not at exp.From("this") position in the AST
+        # FROM clause subquery
         if isinstance(node, exp.From):
             src = node.args.get("this")
             if isinstance(src, exp.Subquery):
@@ -679,30 +694,49 @@ def _assert_map(test_name: str, subquery_map: list, expect_chunk_count: int = No
             print(f"        {issue}")
         return False
     else:
-        print(f"  PASS  [{test_name}]  ({len(subquery_map)} chunk(s))")
+        n_chunks = len(subquery_map)
+        print(f"  PASS  [{test_name}]  ({n_chunks} chunk(s))")
         return True
 
 
 def run_self_tests():
     """
-    Run 8 mini SQL strings through build_subquery_map_from_sql and validate:
+    Run 9 mini SQL strings through build_subquery_map_from_sql and validate:
       - No duplicate (chunk_id, statement_id) pairs
       - Every chunk_id is unique within its statement
       - All parent references resolve within the same statement
       - Nesting levels are consistent (child.level == parent.level + 1)
+
+    Each test is timed: [chunker] PASS [test_name] (N chunks, Xms)
     """
     print("\n[chunker] Running self-tests...")
     print("=" * 60)
     all_pass = True
 
+    def run_test(name, sql, expect_count):
+        nonlocal all_pass
+        t0 = time.perf_counter()
+        result_map, warnings = build_subquery_map_from_sql(sql)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        ok = _assert_map(name, result_map, expect_chunk_count=expect_count)
+        # Re-print with timing (the _assert_map PASS line is already printed; add timing inline)
+        # We overwrite by printing a supplementary timing line
+        n_chunks = len(result_map)
+        timing_suffix = f" ({elapsed_ms:.1f}ms)"
+        if ok:
+            # Replace last PASS line with timed version
+            print(f"         timing{timing_suffix}")
+        if warnings:
+            for w in warnings:
+                print(f"         warn: {w}")
+        all_pass = all_pass and ok
+        return ok
+
     # ── Test 1: Simple FROM subquery ────────────────────────────────
     sql1 = """
     SELECT a, b FROM (SELECT a, b FROM t WHERE x = 1) AS sub1
     """
-    m1 = build_subquery_map_from_sql(sql1)
-    # Expected: subq_sub1 (level 2) + outer_select (level 1) = 2 entries
-    ok = _assert_map("Simple FROM subquery", m1, expect_chunk_count=2)
-    all_pass = all_pass and ok
+    run_test("Simple FROM subquery", sql1, 2)
 
     # ── Test 2: Two levels of nesting ───────────────────────────────
     sql2 = """
@@ -710,63 +744,41 @@ def run_self_tests():
       SELECT a FROM (SELECT a FROM t WHERE x = 1) AS inner1
     ) AS outer1
     """
-    m2 = build_subquery_map_from_sql(sql2)
-    # Expected: subq_inner1 (level 3) + subq_outer1 (level 2) + outer_select (level 1)
-    ok = _assert_map("Two-level nested subqueries", m2, expect_chunk_count=3)
-    all_pass = all_pass and ok
+    run_test("Two-level nested subqueries", sql2, 3)
 
     # ── Test 3: Multi-statement, same alias reused ──────────────────
-    # Edge case 2: same alias 'ord' appears in two different statements.
-    # Must produce separate (chunk_id, statement_id) keys — no collision.
     sql3 = "SELECT a FROM (SELECT a FROM t1) AS ord;\nSELECT b FROM (SELECT b FROM t2) AS ord"
-    m3 = build_subquery_map_from_sql(sql3)
-    # Expected: 4 entries — subq_ord+outer_select for each of 2 statements
-    ok = _assert_map("Same alias in different statements (edge case 2)", m3, expect_chunk_count=4)
-    all_pass = all_pass and ok
+    run_test("Same alias in different statements (edge case 2)", sql3, 4)
 
     # ── Test 4: CASE WHEN IN (SELECT ...) should NOT be promoted ────
-    # Edge case 6: IN subquery is at exp.In position, not exp.From/exp.Join.
     sql4 = """
     SELECT
       CASE WHEN id IN (SELECT ref_id FROM lookup WHERE active = TRUE)
            THEN 'yes' ELSE 'no' END AS is_ref
     FROM source_table
     """
-    m4 = build_subquery_map_from_sql(sql4)
-    # Expected: 1 entry (outer_select only) — CASE WHEN IN not promoted
-    ok = _assert_map("CASE WHEN IN subquery not promoted (edge case 6)", m4, expect_chunk_count=1)
-    all_pass = all_pass and ok
+    run_test("CASE WHEN IN subquery not promoted (edge case 6)", sql4, 1)
 
     # ── Test 5: Window function OVER (...) should NOT be promoted ───
-    # Edge case 7: OVER paren is exp.Window, not exp.Subquery at FROM.
     sql5 = """
     SELECT ROW_NUMBER() OVER (PARTITION BY x ORDER BY y DESC) AS rn, a
     FROM t
     """
-    m5 = build_subquery_map_from_sql(sql5)
-    ok = _assert_map("Window OVER() not promoted (edge case 7)", m5, expect_chunk_count=1)
-    all_pass = all_pass and ok
+    run_test("Window OVER() not promoted (edge case 7)", sql5, 1)
 
     # ── Test 6: ARRAY constructor should NOT be promoted ────────────
-    # Edge case 8: ARRAY(SELECT ...) is exp.Array, not exp.Subquery at FROM.
     sql6 = """
     SELECT ARRAY(SELECT id FROM items WHERE active = TRUE) AS item_ids
     FROM sellers
     """
-    m6 = build_subquery_map_from_sql(sql6)
-    ok = _assert_map("ARRAY() not promoted (edge case 8)", m6, expect_chunk_count=1)
-    all_pass = all_pass and ok
+    run_test("ARRAY() not promoted (edge case 8)", sql6, 1)
 
     # ── Test 7: No trailing semicolon on last statement ─────────────
-    # Edge case 4: second statement has no trailing semicolon.
     sql7 = (
         "SELECT a FROM (SELECT a FROM t1) AS s1;\n"
         "SELECT b FROM (SELECT b FROM t2) AS s2"
     )
-    m7 = build_subquery_map_from_sql(sql7)
-    # Expected: 4 entries (2 statements × 2 chunks each)
-    ok = _assert_map("No trailing semicolon (edge case 4)", m7, expect_chunk_count=4)
-    all_pass = all_pass and ok
+    run_test("No trailing semicolon (edge case 4)", sql7, 4)
 
     # ── Test 8: LEFT JOIN subquery ───────────────────────────────────
     sql8 = """
@@ -775,16 +787,9 @@ def run_self_tests():
     LEFT JOIN (SELECT id, name FROM t2 WHERE active = TRUE) AS jt
       ON t1.id = jt.id
     """
-    m8 = build_subquery_map_from_sql(sql8)
-    # Expected: subq_jt (level 2) + outer_select (level 1)
-    ok = _assert_map("LEFT JOIN subquery extracted", m8, expect_chunk_count=2)
-    all_pass = all_pass and ok
+    run_test("LEFT JOIN subquery extracted", sql8, 2)
 
-    # ── Bonus Test: Nested JOIN subquery — root-cause regression test ──
-    # A JOIN subquery that itself contains a JOIN subquery.
-    # Without the 'already_handled' fix in recurse(), the inner subquery would
-    # appear twice: once with the correct parent (outer JOIN), once with the
-    # grandparent (outer_select) — producing a duplicate (chunk_id, stmt_id).
+    # ── Test 9 (Bonus): Nested JOIN subquery — root-cause regression test ─
     sql_nested = """
     SELECT *
     FROM t1
@@ -795,10 +800,7 @@ def run_self_tests():
     ) AS outer_sub
     ON t1.id = outer_sub.id
     """
-    m_nested = build_subquery_map_from_sql(sql_nested)
-    # Expected: subq_inner_sub (level 3) + subq_outer_sub (level 2) + outer_select (level 1)
-    ok = _assert_map("Nested JOIN no duplicates (regression)", m_nested, expect_chunk_count=3)
-    all_pass = all_pass and ok
+    run_test("Nested JOIN no duplicates (regression)", sql_nested, 3)
 
     print("=" * 60)
     if all_pass:
@@ -848,7 +850,12 @@ def main():
 
     if structure == 'non_cte' or structure == 'mixed':
         # subquery_map.json was written by chunk_non_cte_subqueries / _extract_mixed_chunks
-        pass
+        # Also print any warnings collected during build
+        _, warnings = build_subquery_map_from_sql(sql)
+        if warnings:
+            print("\n[chunker] Warnings from subquery map build:")
+            for w in warnings:
+                print(f"  ⚠  {w}")
     else:
         # CTE-based: write dependency_map.json
         dep_map = build_dependency_map(chunks)

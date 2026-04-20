@@ -1,5 +1,7 @@
 # BQ SQL Optimizer — Full Pipeline
 
+> This is the detailed reference for CLAUDE.md. Hard rules from `docs/hard-rules.md` are consolidated here.
+
 Run all 8 steps autonomously in order. No confirmation prompts between steps.
 
 ---
@@ -215,3 +217,25 @@ Print:
 
 Output written to: optimized_query.sql
 ```
+
+---
+
+## Robustness Rules
+
+**Rule 1 — Skip non-promotable expressions.**
+Only `FROM (SELECT ...)` and `JOIN (SELECT ...)` positions are promotable. `CASE WHEN`, `OVER(...)` window functions, and `ARRAY()`/`STRUCT()` constructors are not subqueries — do not annotate or promote them.
+
+**Rule 2 — Annotate at definition, not reference.**
+A subquery alias may appear in multiple chunks. It is defined in the chunk where the opening `(` appears. Annotate and optimize the definition chunk only.
+
+**Rule 3 — Statement-scoped CTEs.**
+For multi-statement SQL files, process each statement independently. CTEs are scoped to their statement — never share a CTE across statement boundaries in BigQuery.
+
+**Rule 4 — CTE name collision guard.**
+When promoting a subquery to a CTE, check for name collisions in the same statement. If a collision exists, suffix with `_v2` and add an explanatory comment.
+
+**Rule 5 — Filter at the raw source.**
+Date/partition filters must be pushed to the earliest CTE scanning the raw table. A filter on an intermediate CTE is not sufficient if the raw scan has no filter.
+
+**Rule 6 — Keep documentation in sync.**
+After running the pipeline, update `CLAUDE.md` and `docs/pipeline.md` if new anti-patterns or edge cases were discovered.

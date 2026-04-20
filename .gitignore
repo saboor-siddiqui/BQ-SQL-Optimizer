@@ -22,3 +22,4 @@ optimized_chunks/*
 cross_chunk_report.json
 optimized_query.sql
 optimized_query_v2.sql
+optimization_plan.txt
